@@ -22,9 +22,10 @@ use browser_use_providers::{
     claude_code_oauth_authorize_url, claude_code_oauth_pkce,
     exchange_claude_code_authorization_code, load_codex_auth, load_codex_auth_file,
     parse_claude_code_authorization_input, refresh_claude_code_oauth, AnthropicMessagesProvider,
-    ClaudeCodeOAuthCredential, CodexAuth, CodexResponsesProvider, FakeProvider, ModelProvider,
-    OpenAICompatibleChatProvider, OpenAIResponsesProvider, CLAUDE_CODE_CALLBACK_HOST,
-    CLAUDE_CODE_CALLBACK_PATH, CLAUDE_CODE_CALLBACK_PORT,
+    ClaudeCodeOAuthCredential, CodexAuth, CodexResponsesProvider, FakeProvider, GoogleAdcProvider,
+    ModelProvider, OpenAICompatibleChatProvider, OpenAIResponsesProvider,
+    CLAUDE_CODE_CALLBACK_HOST, CLAUDE_CODE_CALLBACK_PATH, CLAUDE_CODE_CALLBACK_PORT,
+    GOOGLE_ADC_PROVIDER_NAME,
 };
 use browser_use_python_worker::PythonWorker;
 use browser_use_store::{now_ms, resolve_state_dir, Store};
@@ -68,6 +69,11 @@ enum Command {
         #[arg(long, default_value = "claude-sonnet-4-6")]
         model: String,
     },
+    RunGemini {
+        text: String,
+        #[arg(long, default_value = "gemini-3.5-flash")]
+        model: String,
+    },
     RunOpenrouter {
         text: String,
         #[arg(long, default_value = "openai/gpt-5.5")]
@@ -91,6 +97,11 @@ enum Command {
     RunAnthropicSession {
         task_id: String,
         #[arg(long, default_value = "claude-sonnet-4-6")]
+        model: String,
+    },
+    RunGeminiSession {
+        task_id: String,
+        #[arg(long, default_value = "gemini-3.5-flash")]
         model: String,
     },
     RunOpenrouterSession {
@@ -317,6 +328,35 @@ enum Command {
         #[arg(long)]
         browser_mode: Option<String>,
     },
+    DatasetRunGemini {
+        dataset: String,
+        #[arg(long, default_value_t = 1)]
+        count: usize,
+        #[arg(long = "task-id")]
+        task_ids: Vec<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value = "gemini-3.5-flash")]
+        model: String,
+        #[arg(long, default_value_t = 80)]
+        max_turns: usize,
+        #[arg(long, default_value_t = 120)]
+        python_timeout_seconds: u64,
+        #[arg(long)]
+        run_id: Option<String>,
+        #[arg(long)]
+        resume: bool,
+        #[arg(long)]
+        skip_failed: bool,
+        #[arg(long)]
+        stop_on_failure: bool,
+        #[arg(long, default_value_t = 2)]
+        max_attempts: usize,
+        #[arg(long, default_value_t = 1)]
+        concurrency: usize,
+        #[arg(long)]
+        browser_mode: Option<String>,
+    },
     DatasetRunOpenrouter {
         dataset: String,
         #[arg(long, default_value_t = 1)]
@@ -478,12 +518,16 @@ fn main() -> Result<()> {
         Command::RunOpenai { text, model } => run_openai(&store, text, model),
         Command::RunCodex { text, model } => run_codex(&store, text, model),
         Command::RunAnthropic { text, model } => run_anthropic(&store, text, model),
+        Command::RunGemini { text, model } => run_google_adc(&store, text, model),
         Command::RunOpenrouter { text, model } => run_openrouter(&store, text, model),
         Command::RunDeepseek { text, model } => run_deepseek(&store, text, model),
         Command::RunOpenaiSession { task_id, model } => run_openai_session(&store, &task_id, model),
         Command::RunCodexSession { task_id, model } => run_codex_session(&store, &task_id, model),
         Command::RunAnthropicSession { task_id, model } => {
             run_anthropic_session(&store, &task_id, model)
+        }
+        Command::RunGeminiSession { task_id, model } => {
+            run_google_adc_session(&store, &task_id, model)
         }
         Command::RunOpenrouterSession { task_id, model } => {
             run_openrouter_session(&store, &task_id, model)
@@ -668,6 +712,40 @@ fn main() -> Result<()> {
             max_turns,
             python_timeout_seconds,
         ),
+        Command::DatasetRunGemini {
+            dataset,
+            count,
+            task_ids,
+            all,
+            model,
+            max_turns,
+            python_timeout_seconds,
+            run_id,
+            resume,
+            skip_failed,
+            stop_on_failure,
+            max_attempts,
+            concurrency,
+            browser_mode,
+        } => dataset_run_google_adc(
+            &store,
+            &dataset,
+            DatasetRunOptions {
+                count,
+                task_ids,
+                all,
+                run_id,
+                resume,
+                skip_failed,
+                stop_on_failure,
+                max_attempts,
+                concurrency,
+                browser_mode,
+            },
+            model,
+            max_turns,
+            python_timeout_seconds,
+        ),
         Command::DatasetRunOpenrouter {
             dataset,
             count,
@@ -712,11 +790,13 @@ fn command_name(command: &Command) -> &'static str {
         Command::RunOpenai { .. } => "run_openai",
         Command::RunCodex { .. } => "run_codex",
         Command::RunAnthropic { .. } => "run_anthropic",
+        Command::RunGemini { .. } => "run_gemini",
         Command::RunOpenrouter { .. } => "run_openrouter",
         Command::RunDeepseek { .. } => "run_deepseek",
         Command::RunOpenaiSession { .. } => "run_openai_session",
         Command::RunCodexSession { .. } => "run_codex_session",
         Command::RunAnthropicSession { .. } => "run_anthropic_session",
+        Command::RunGeminiSession { .. } => "run_gemini_session",
         Command::RunOpenrouterSession { .. } => "run_openrouter_session",
         Command::RunDeepseekSession { .. } => "run_deepseek_session",
         Command::Followup { .. } => "followup",
@@ -747,6 +827,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::DatasetRunOpenai { .. } => "dataset_run_openai",
         Command::DatasetRunCodex { .. } => "dataset_run_codex",
         Command::DatasetRunAnthropic { .. } => "dataset_run_anthropic",
+        Command::DatasetRunGemini { .. } => "dataset_run_gemini",
         Command::DatasetRunOpenrouter { .. } => "dataset_run_openrouter",
     }
 }
@@ -1040,6 +1121,14 @@ fn run_anthropic(store: &Store, text: String, model: String) -> Result<()> {
     Ok(())
 }
 
+fn run_google_adc(store: &Store, text: String, model: String) -> Result<()> {
+    let config =
+        ProviderRunConfig::new(ProviderBackend::GoogleAdc, model).with_options(cli_agent_options());
+    let session_id = run_agent_from_config(store, &text, std::env::current_dir()?, config)?;
+    println!("{session_id}");
+    Ok(())
+}
+
 fn run_openrouter(store: &Store, text: String, model: String) -> Result<()> {
     let config = ProviderRunConfig::new(ProviderBackend::Openrouter, model)
         .with_options(cli_agent_options());
@@ -1078,6 +1167,15 @@ fn run_anthropic_session(store: &Store, task_id: &str, model: String) -> Result<
     ensure_task_exists(store, task_id)?;
     let config =
         ProviderRunConfig::new(ProviderBackend::Anthropic, model).with_options(cli_agent_options());
+    let session_id = run_existing_session_from_config(store, task_id, config)?;
+    println!("{session_id}");
+    Ok(())
+}
+
+fn run_google_adc_session(store: &Store, task_id: &str, model: String) -> Result<()> {
+    ensure_task_exists(store, task_id)?;
+    let config =
+        ProviderRunConfig::new(ProviderBackend::GoogleAdc, model).with_options(cli_agent_options());
     let session_id = run_existing_session_from_config(store, task_id, config)?;
     println!("{session_id}");
     Ok(())
@@ -1922,6 +2020,12 @@ fn anthropic_provider(store: &Store, model: String) -> Result<AnthropicMessagesP
     ))
 }
 
+fn google_adc_provider(model: String) -> Result<GoogleAdcProvider> {
+    GoogleAdcProvider::from_env(model).context(
+        "configure Google ADC: set GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION, then ensure Application Default Credentials can fetch an access token",
+    )
+}
+
 fn claude_code_access_token(store: &Store) -> Result<String> {
     if let Some(refresh_token) = store.get_setting("auth.claude_code.refresh_token")? {
         let expires_ms = store
@@ -2382,6 +2486,31 @@ fn dataset_run_anthropic(
         &provider,
         DatasetProviderConfig {
             provider: "anthropic".to_string(),
+            model: model.clone(),
+            browser_mode,
+            max_turns,
+            python_timeout_seconds,
+        },
+    )
+}
+
+fn dataset_run_google_adc(
+    store: &Store,
+    dataset: &str,
+    options: DatasetRunOptions,
+    model: String,
+    max_turns: usize,
+    python_timeout_seconds: u64,
+) -> Result<()> {
+    let provider = google_adc_provider(model.clone())?;
+    let browser_mode = dataset_browser_mode(&options);
+    dataset_run_provider(
+        store,
+        dataset,
+        options,
+        &provider,
+        DatasetProviderConfig {
+            provider: GOOGLE_ADC_PROVIDER_NAME.to_string(),
             model: model.clone(),
             browser_mode,
             max_turns,

@@ -87,6 +87,27 @@ browser config show
 browser diagnostics
 ```
 
+### Google ADC on Gemini Enterprise Agent Platform
+
+Gemini and Claude models can run through Gemini Enterprise Agent Platform with Google Application Default Credentials. Browser Use Terminal reads Google project and location from the environment only and does not store Google access tokens, project, or location in app state.
+
+```bash
+gcloud auth application-default login
+export GOOGLE_CLOUD_PROJECT="your-project-id"
+export GOOGLE_CLOUD_LOCATION="us-central1"
+browser run-gemini "Find the page title for example.com"
+browser run-gemini "Find the page title for example.com" --model claude-sonnet-4-6
+```
+
+`run-gemini` dispatches to the Google or Anthropic publisher based on the `--model` value, so the same command serves both Gemini and Claude on Vertex.
+
+Dataset commands mirror the CLI model commands:
+
+```bash
+browser dataset-run-gemini real_v8 --count 1
+browser dataset-run-gemini real_v8 --count 1 --model claude-sonnet-4-6
+```
+
 ## Development
 
 ```bash

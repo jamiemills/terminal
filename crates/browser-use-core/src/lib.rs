@@ -18,8 +18,9 @@ use browser_use_protocol::{
 };
 use browser_use_providers::{
     load_codex_auth_file, refresh_claude_code_oauth, AnthropicMessagesProvider,
-    ClaudeCodeOAuthCredential, CodexAuth, CodexResponsesProvider, FakeProvider, ModelProvider,
-    OpenAICompatibleChatProvider, OpenAIResponsesProvider, ProviderTurn, ScriptedProvider,
+    ClaudeCodeOAuthCredential, CodexAuth, CodexResponsesProvider, FakeProvider, GoogleAdcProvider,
+    ModelProvider, OpenAICompatibleChatProvider, OpenAIResponsesProvider, ProviderTurn,
+    ScriptedProvider, GOOGLE_ADC_PROVIDER_NAME,
 };
 use browser_use_python_worker::{PythonWorker, PythonWorkerEvent, RunPythonResponse};
 use browser_use_store::{now_ms, AgentSummary, Store};
@@ -57,6 +58,7 @@ pub enum ProviderBackend {
     Codex,
     Openai,
     Anthropic,
+    GoogleAdc,
     Openrouter,
     Deepseek,
     Fake,
@@ -321,6 +323,10 @@ pub fn run_existing_session_from_config(
             let provider = anthropic_provider(store, config.model)?;
             run_existing_session_with_provider(store, &provider, session_id, config.options)
         }
+        ProviderBackend::GoogleAdc => {
+            let provider = google_adc_provider(config.model)?;
+            run_existing_session_with_provider(store, &provider, session_id, config.options)
+        }
         ProviderBackend::Openrouter => {
             let provider = openrouter_provider(store, config.model)?;
             run_existing_session_with_provider(store, &provider, session_id, config.options)
@@ -347,6 +353,7 @@ fn provider_backend_kind(backend: ProviderBackend) -> &'static str {
         ProviderBackend::Codex => "codex",
         ProviderBackend::Openai => "openai",
         ProviderBackend::Anthropic => "anthropic",
+        ProviderBackend::GoogleAdc => GOOGLE_ADC_PROVIDER_NAME,
         ProviderBackend::Openrouter => "openrouter",
         ProviderBackend::Deepseek => "deepseek",
         ProviderBackend::Fake => "fake",
@@ -504,6 +511,12 @@ fn anthropic_provider(store: &Store, model: String) -> Result<AnthropicMessagesP
     Ok(AnthropicMessagesProvider::with_base_url(
         api_key, model, base_url,
     ))
+}
+
+fn google_adc_provider(model: String) -> Result<GoogleAdcProvider> {
+    GoogleAdcProvider::from_env(model).context(
+        "configure Google ADC: set GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION, then ensure Application Default Credentials can fetch an access token",
+    )
 }
 
 fn claude_code_access_token(store: &Store) -> Result<String> {
@@ -1379,7 +1392,7 @@ fn provider_retry_budget(provider_name: &str) -> usize {
     }
     match provider_name {
         "codex" => 5,
-        "openai" | "openai-compatible" | "anthropic" => 3,
+        "openai" | "openai-compatible" | "anthropic" | GOOGLE_ADC_PROVIDER_NAME => 3,
         _ => 0,
     }
 }

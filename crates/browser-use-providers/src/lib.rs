@@ -4,6 +4,7 @@ use base64::{
     Engine as _,
 };
 use browser_use_protocol::{ModelEvent, ModelUsage, ToolCall, ToolSpec};
+use google_cloud_auth::credentials::{AccessTokenCredentials, Builder as GoogleAuthBuilder};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -13,6 +14,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
+use tokio::runtime::Runtime;
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Default)]
@@ -691,13 +693,21 @@ fn parse_form_pairs(value: &str) -> Vec<(String, String)> {
 }
 
 fn percent_encode(value: &str) -> String {
-    let mut encoded = String::new();
+    encode_unreserved_bytes(value, true)
+}
+
+fn percent_encode_path(value: &str) -> String {
+    encode_unreserved_bytes(value, false)
+}
+
+fn encode_unreserved_bytes(value: &str, space_as_plus: bool) -> String {
+    let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
                 encoded.push(byte as char)
             }
-            b' ' => encoded.push('+'),
+            b' ' if space_as_plus => encoded.push('+'),
             _ => encoded.push_str(&format!("%{byte:02X}")),
         }
     }
@@ -851,6 +861,729 @@ fn codex_responses_url(base_url: &str) -> String {
     } else {
         format!("{normalized}/codex/responses")
     }
+}
+
+const GOOGLE_CLOUD_PLATFORM_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
+pub const GOOGLE_ADC_PROVIDER_NAME: &str = "google-adc";
+const DEFAULT_VERTEX_BASE_URL: &str = "https://aiplatform.googleapis.com";
+const VERTEX_BASE_URL_ENV: &str = "LLM_BROWSER_GEMINI_ENTERPRISE_BASE_URL";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Publisher {
+    Google,
+    Anthropic,
+}
+
+impl Publisher {
+    fn for_model(model: &str) -> Self {
+        if model.trim_start().starts_with("claude-") {
+            Self::Anthropic
+        } else {
+            Self::Google
+        }
+    }
+
+    fn path_segment(self) -> &'static str {
+        match self {
+            Self::Google => "google",
+            Self::Anthropic => "anthropic",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GoogleAdcProvider {
+    project_id: String,
+    location: String,
+    model: String,
+    publisher: Publisher,
+    base_url: String,
+    instructions: String,
+    auth: GoogleAdcAuth,
+    client: reqwest::blocking::Client,
+}
+
+#[derive(Clone, Debug)]
+enum GoogleAdcAuth {
+    Real(AccessTokenCredentials),
+    #[cfg(test)]
+    Static(String),
+}
+
+fn shared_google_adc_runtime() -> Result<&'static Runtime> {
+    static RUNTIME: OnceLock<std::result::Result<Runtime, String>> = OnceLock::new();
+    match RUNTIME.get_or_init(|| Runtime::new().map_err(|error| error.to_string())) {
+        Ok(runtime) => Ok(runtime),
+        Err(error) => bail!("create Google ADC runtime: {error}"),
+    }
+}
+
+fn shared_google_adc_credentials() -> Result<AccessTokenCredentials> {
+    static CREDENTIALS: OnceLock<Mutex<Option<AccessTokenCredentials>>> = OnceLock::new();
+    let slot = CREDENTIALS.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().expect("google adc credential lock");
+    if let Some(credentials) = guard.as_ref() {
+        return Ok(credentials.clone());
+    }
+    let runtime = shared_google_adc_runtime()?;
+    let _enter = runtime.enter();
+    let credentials = GoogleAuthBuilder::default()
+        .with_scopes([GOOGLE_CLOUD_PLATFORM_SCOPE])
+        .build_access_token_credentials()
+        .context("load Google Application Default Credentials")?;
+    *guard = Some(credentials.clone());
+    Ok(credentials)
+}
+
+impl GoogleAdcAuth {
+    fn new() -> Result<Self> {
+        Ok(Self::Real(shared_google_adc_credentials()?))
+    }
+
+    #[cfg(test)]
+    fn static_token(token: impl Into<String>) -> Self {
+        Self::Static(token.into())
+    }
+
+    fn bearer_token(&self) -> Result<String> {
+        let token = match self {
+            Self::Real(credentials) => {
+                shared_google_adc_runtime()?
+                    .block_on(credentials.access_token())
+                    .context("fetch Google ADC access token")?
+                    .token
+            }
+            #[cfg(test)]
+            Self::Static(token) => token.clone(),
+        };
+        if token.trim().is_empty() {
+            bail!("Google ADC access token was empty");
+        }
+        Ok(token)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoogleAdcConfig {
+    pub project_id: String,
+    pub location: String,
+}
+
+impl GoogleAdcConfig {
+    pub fn from_env() -> Result<Self> {
+        let project_id = required_google_env("GOOGLE_CLOUD_PROJECT")?;
+        let location = required_google_env("GOOGLE_CLOUD_LOCATION")?;
+        Ok(Self {
+            project_id,
+            location,
+        })
+    }
+}
+
+fn required_google_env(name: &str) -> Result<String> {
+    let value = std::env::var(name).with_context(|| {
+        format!(
+            "set {name}; for local development run `gcloud auth application-default login` and export {name}"
+        )
+    })?;
+    let value = value.trim().to_string();
+    if value.is_empty() {
+        bail!("{name} is empty");
+    }
+    Ok(value)
+}
+
+pub fn google_adc_ready() -> Result<()> {
+    let _config = GoogleAdcConfig::from_env()?;
+    GoogleAdcAuth::new()?.bearer_token()?;
+    Ok(())
+}
+
+impl GoogleAdcProvider {
+    pub fn from_env(model: impl Into<String>) -> Result<Self> {
+        let config = GoogleAdcConfig::from_env()?;
+        Self::new(config.project_id, config.location, model)
+    }
+
+    pub fn new(
+        project_id: impl Into<String>,
+        location: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Result<Self> {
+        let base_url = std::env::var(VERTEX_BASE_URL_ENV)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_VERTEX_BASE_URL.to_string());
+        // Probe early so misconfiguration fails fast rather than at the first turn.
+        let auth = GoogleAdcAuth::new()?;
+        auth.bearer_token()?;
+        Ok(Self::with_auth(project_id, location, model, base_url, auth))
+    }
+
+    fn with_auth(
+        project_id: impl Into<String>,
+        location: impl Into<String>,
+        model: impl Into<String>,
+        base_url: impl Into<String>,
+        auth: GoogleAdcAuth,
+    ) -> Self {
+        let model = model.into();
+        let publisher = Publisher::for_model(&model);
+        Self {
+            project_id: project_id.into(),
+            location: location.into(),
+            model,
+            publisher,
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            instructions: default_instructions(),
+            auth,
+            client: reqwest::blocking::Client::new(),
+        }
+    }
+
+    pub fn with_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.instructions = instructions.into();
+        self
+    }
+
+    fn endpoint_base(&self) -> String {
+        if self.base_url == DEFAULT_VERTEX_BASE_URL {
+            if self.location == "global" {
+                return self.base_url.clone();
+            }
+            format!("https://{}-aiplatform.googleapis.com", self.location)
+        } else {
+            self.base_url.clone()
+        }
+    }
+
+    fn turn_url(&self) -> String {
+        let endpoint = match self.publisher {
+            Publisher::Google => "streamGenerateContent?alt=sse",
+            Publisher::Anthropic => "streamRawPredict",
+        };
+        format!(
+            "{}/v1/projects/{}/locations/{}/publishers/{}/models/{}:{}",
+            self.endpoint_base(),
+            percent_encode_path(&self.project_id),
+            percent_encode_path(&self.location),
+            self.publisher.path_segment(),
+            percent_encode_path(&self.model),
+            endpoint,
+        )
+    }
+
+    fn send_turn_request(&self, turn: &ProviderTurn) -> Result<reqwest::blocking::Response> {
+        let (body, request_label) = match self.publisher {
+            Publisher::Google => (gemini_request_body(turn, &self.instructions)?, "Gemini"),
+            Publisher::Anthropic => (claude_request_body(turn, &self.instructions)?, "Claude"),
+        };
+        let mut request = self
+            .client
+            .post(self.turn_url())
+            .bearer_auth(self.auth.bearer_token()?);
+        if matches!(self.publisher, Publisher::Anthropic) {
+            request = request.header("accept", "text/event-stream");
+        }
+        let response = request.json(&body).send().with_context(|| {
+            format!("send Gemini Enterprise Agent Platform {request_label} request")
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().unwrap_or_default();
+            bail!(
+                "Gemini Enterprise Agent Platform {request_label} request failed ({status}): {}",
+                truncate_error_body(&body)
+            );
+        }
+        Ok(response)
+    }
+}
+
+impl ModelProvider for GoogleAdcProvider {
+    fn provider_name(&self) -> &'static str {
+        GOOGLE_ADC_PROVIDER_NAME
+    }
+
+    fn model_name(&self) -> &str {
+        &self.model
+    }
+
+    fn start_turn(&self, turn: ProviderTurn) -> Result<Vec<ModelEvent>> {
+        let mut events = Vec::new();
+        self.stream_turn(turn, &mut |event| {
+            events.push(event);
+            Ok(())
+        })?;
+        Ok(events)
+    }
+
+    fn stream_turn(
+        &self,
+        turn: ProviderTurn,
+        on_event: &mut dyn FnMut(ModelEvent) -> Result<()>,
+    ) -> Result<()> {
+        match self.publisher {
+            Publisher::Google => {
+                let response = self.send_turn_request(&turn)?;
+                parse_gemini_sse_stream(response, &self.model, on_event)
+            }
+            Publisher::Anthropic => {
+                let tools = turn.tools.clone();
+                let response = self.send_turn_request(&turn)?;
+                parse_claude_sse_stream(response, &self.model, &tools, on_event)
+            }
+        }
+    }
+}
+
+fn claude_request_body(turn: &ProviderTurn, instructions: &str) -> Result<Value> {
+    let tools = tool_specs_to_anthropic_tools(&turn.tools, false);
+    let mut body = json!({
+        "anthropic_version": "vertex-2023-10-16",
+        "max_tokens": 16000,
+        "system": anthropic_system_blocks(instructions, false),
+        "messages": messages_to_anthropic_messages(&turn.messages, false)?,
+    });
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(tools);
+        body["tool_choice"] = json!({"type": "auto"});
+    }
+    Ok(body)
+}
+
+fn gemini_request_body(turn: &ProviderTurn, instructions: &str) -> Result<Value> {
+    let contents = messages_to_gemini_contents(&turn.messages)?;
+    let mut body = json!({
+        "systemInstruction": {
+            "parts": [{ "text": instructions }]
+        },
+        "contents": contents,
+    });
+    let tools = tool_specs_to_gemini_tools(&turn.tools);
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(tools);
+    }
+    Ok(body)
+}
+
+fn messages_to_gemini_contents(messages: &[Value]) -> Result<Vec<Value>> {
+    let mut contents = Vec::new();
+    for message in messages {
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("user");
+        match role {
+            "assistant" => {
+                let mut parts = Vec::new();
+                let text = message_content_as_text(message);
+                if !text.is_empty() {
+                    parts.push(json!({ "text": text }));
+                }
+                for call in message
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    parts.push(gemini_function_call_part(call)?);
+                }
+                if !parts.is_empty() {
+                    contents.push(json!({ "role": "model", "parts": parts }));
+                }
+            }
+            "tool" => {
+                let name = tool_name(message);
+                contents.push(json!({
+                    "role": "function",
+                    "parts": [{
+                        "functionResponse": {
+                            "name": name,
+                            "response": { "content": tool_output_text(message) }
+                        }
+                    }]
+                }));
+                if let Some(visual_context) = gemini_visual_context_content(message) {
+                    contents.push(visual_context);
+                }
+            }
+            "system" => {
+                let text = message_content_as_text(message);
+                if !text.is_empty() {
+                    contents.push(json!({
+                        "role": "user",
+                        "parts": [{ "text": format!("System context:\n{text}") }]
+                    }));
+                }
+            }
+            _ => {
+                let parts = gemini_user_parts(message);
+                if !parts.is_empty() {
+                    contents.push(json!({ "role": "user", "parts": parts }));
+                }
+            }
+        }
+    }
+    Ok(contents)
+}
+
+fn gemini_user_parts(message: &Value) -> Vec<Value> {
+    match message.get("content") {
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| match part.get("type").and_then(Value::as_str) {
+                Some("input_image") => {
+                    let image_url = part.get("image_url").and_then(Value::as_str)?;
+                    let (mime_type, data) = data_url_source(image_url)?;
+                    Some(json!({ "inlineData": { "mimeType": mime_type, "data": data } }))
+                }
+                Some("input_text") | Some("output_text") | Some("text") | None => part
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                    .map(|text| json!({ "text": text })),
+                _ => None,
+            })
+            .collect(),
+        _ => {
+            let text = message_content_as_text(message);
+            if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({ "text": text })]
+            }
+        }
+    }
+}
+
+fn gemini_visual_context_content(message: &Value) -> Option<Value> {
+    let images = tool_output_images(message);
+    if images.is_empty() {
+        return None;
+    }
+    let mut content = vec![json!({
+        "type": "input_text",
+        "text": visual_context_text(
+            message
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .unwrap_or("tool"),
+            tool_name(message),
+        ),
+    })];
+    content.extend(images);
+    let visual_message = json!({ "content": content });
+    Some(json!({ "role": "user", "parts": gemini_user_parts(&visual_message) }))
+}
+
+fn gemini_function_call_part(call: &Value) -> Result<Value> {
+    let name = call
+        .get("name")
+        .and_then(Value::as_str)
+        .context("assistant tool call missing name")?;
+    let args = call.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    Ok(json!({
+        "functionCall": {
+            "name": name,
+            "args": args,
+        }
+    }))
+}
+
+fn tool_specs_to_gemini_tools(tools: &[ToolSpec]) -> Vec<Value> {
+    if tools.is_empty() {
+        return Vec::new();
+    }
+    vec![json!({
+        "functionDeclarations": tools
+            .iter()
+            .map(|tool| json!({
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.input_schema,
+            }))
+            .collect::<Vec<_>>()
+    })]
+}
+
+fn parse_gemini_sse_stream(
+    response: reqwest::blocking::Response,
+    model: &str,
+    on_event: &mut dyn FnMut(ModelEvent) -> Result<()>,
+) -> Result<()> {
+    let mut emitted_done = false;
+    for_each_sse_event(
+        response,
+        "read Gemini Enterprise Agent Platform Gemini SSE line",
+        |data| {
+            let event: Value = serde_json::from_str(data)
+                .context("parse Gemini Enterprise Agent Platform Gemini SSE JSON")?;
+            parse_gemini_sse_event(&event, model, on_event, &mut emitted_done)
+        },
+    )?;
+    if !emitted_done {
+        on_event(ModelEvent::Done)?;
+    }
+    Ok(())
+}
+
+fn parse_gemini_sse_event(
+    event: &Value,
+    model: &str,
+    on_event: &mut dyn FnMut(ModelEvent) -> Result<()>,
+    emitted_done: &mut bool,
+) -> Result<()> {
+    for part in event
+        .get("candidates")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|candidate| candidate.get("content"))
+        .filter_map(|content| content.get("parts"))
+        .filter_map(Value::as_array)
+        .flatten()
+    {
+        if let Some(text) = part.get("text").and_then(Value::as_str) {
+            if !text.is_empty() {
+                on_event(ModelEvent::TextDelta {
+                    text: text.to_string(),
+                })?;
+            }
+        }
+        if let Some(call) = part.get("functionCall") {
+            let name = call
+                .get("name")
+                .and_then(Value::as_str)
+                .context("Gemini Enterprise Agent Platform Gemini functionCall missing name")?;
+            let arguments = call.get("args").cloned().unwrap_or_else(|| json!({}));
+            on_event(ModelEvent::ToolCall {
+                call: ToolCall {
+                    id: format!("call_{}", Uuid::new_v4().simple()),
+                    name: name.to_string(),
+                    arguments,
+                },
+            })?;
+        }
+    }
+    if let Some(usage) = gemini_usage_from_metadata(event.get("usageMetadata"), model) {
+        on_event(ModelEvent::Usage { usage })?;
+    }
+    if event
+        .get("candidates")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|candidate| candidate.get("finishReason").is_some())
+    {
+        *emitted_done = true;
+        on_event(ModelEvent::Done)?;
+    }
+    Ok(())
+}
+
+fn gemini_usage_from_metadata(usage: Option<&Value>, model: &str) -> Option<ModelUsage> {
+    let usage = usage?;
+    let input_tokens = usage.get("promptTokenCount").and_then(Value::as_i64);
+    let output_tokens = usage.get("candidatesTokenCount").and_then(Value::as_i64);
+    let total_tokens = usage
+        .get("totalTokenCount")
+        .and_then(Value::as_i64)
+        .or_else(|| Some(input_tokens? + output_tokens?));
+    Some(add_usage_cost(
+        model,
+        ModelUsage {
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            ..Default::default()
+        },
+    ))
+}
+
+struct ClaudeBlock {
+    id: String,
+    name: String,
+    input_json: String,
+}
+
+fn parse_claude_sse_stream(
+    response: reqwest::blocking::Response,
+    model: &str,
+    tools: &[ToolSpec],
+    on_event: &mut dyn FnMut(ModelEvent) -> Result<()>,
+) -> Result<()> {
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if content_type.contains("application/json") {
+        let body: Value = response
+            .json()
+            .context("parse Gemini Enterprise Agent Platform Claude JSON response")?;
+        for event in parse_anthropic_messages_output(&body, model, tools, false)? {
+            on_event(event)?;
+        }
+        return Ok(());
+    }
+    let mut emitted_done = false;
+    let mut blocks = HashMap::<i64, ClaudeBlock>::new();
+    for_each_sse_event(
+        response,
+        "read Gemini Enterprise Agent Platform Claude SSE line",
+        |data| {
+            let event: Value = serde_json::from_str(data)
+                .context("parse Gemini Enterprise Agent Platform Claude SSE JSON")?;
+            parse_claude_sse_event(&event, model, &mut blocks, on_event, &mut emitted_done)
+        },
+    )?;
+    if !emitted_done {
+        on_event(ModelEvent::Done)?;
+    }
+    Ok(())
+}
+
+fn parse_claude_sse_event(
+    event: &Value,
+    model: &str,
+    blocks: &mut HashMap<i64, ClaudeBlock>,
+    on_event: &mut dyn FnMut(ModelEvent) -> Result<()>,
+    emitted_done: &mut bool,
+) -> Result<()> {
+    match event.get("type").and_then(Value::as_str) {
+        Some("content_block_start") => {
+            if event
+                .get("content_block")
+                .and_then(|block| block.get("type"))
+                .and_then(Value::as_str)
+                == Some("tool_use")
+            {
+                let index = event.get("index").and_then(Value::as_i64).unwrap_or(0);
+                let block = event.get("content_block").unwrap_or(&Value::Null);
+                blocks.insert(
+                    index,
+                    ClaudeBlock {
+                        id: block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        name: block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        input_json: block
+                            .get("input")
+                            .filter(|input| !input.is_null())
+                            .map(ToString::to_string)
+                            .unwrap_or_default(),
+                    },
+                );
+            }
+        }
+        Some("content_block_delta") => {
+            let delta = event.get("delta").unwrap_or(&Value::Null);
+            match delta.get("type").and_then(Value::as_str) {
+                Some("text_delta") => {
+                    if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                        on_event(ModelEvent::TextDelta {
+                            text: text.to_string(),
+                        })?;
+                    }
+                }
+                Some("thinking_delta") => {
+                    if let Some(text) = delta
+                        .get("thinking")
+                        .or_else(|| delta.get("text"))
+                        .and_then(Value::as_str)
+                    {
+                        on_event(ModelEvent::ThinkingDelta {
+                            text: text.to_string(),
+                            label: Some("thinking".to_string()),
+                        })?;
+                    }
+                }
+                Some("input_json_delta") => {
+                    let index = event.get("index").and_then(Value::as_i64).unwrap_or(0);
+                    if let Some(block) = blocks.get_mut(&index) {
+                        if let Some(partial) = delta.get("partial_json").and_then(Value::as_str) {
+                            block.input_json.push_str(partial);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some("content_block_stop") => {
+            let index = event.get("index").and_then(Value::as_i64).unwrap_or(0);
+            if let Some(block) = blocks.remove(&index) {
+                if !block.name.is_empty() {
+                    let arguments = serde_json::from_str::<Value>(&block.input_json)
+                        .unwrap_or_else(|_| json!({}));
+                    on_event(ModelEvent::ToolCall {
+                        call: ToolCall {
+                            id: if block.id.is_empty() {
+                                format!("call_{}", Uuid::new_v4().simple())
+                            } else {
+                                block.id
+                            },
+                            name: block.name,
+                            arguments,
+                        },
+                    })?;
+                }
+            }
+        }
+        Some("message_delta") => {
+            if let Some(usage) = parse_usage(event.get("usage"), model) {
+                on_event(ModelEvent::Usage { usage })?;
+            }
+        }
+        Some("message_stop") => {
+            *emitted_done = true;
+            on_event(ModelEvent::Done)?;
+        }
+        Some("error") => bail!("Gemini Enterprise Agent Platform Claude stream error: {event}"),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn for_each_sse_event(
+    response: reqwest::blocking::Response,
+    read_context: &str,
+    mut on_event: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let mut data_lines: Vec<String> = Vec::new();
+    for line in BufReader::new(response).lines() {
+        let line = line.context(read_context.to_string())?;
+        if line.is_empty() {
+            if let Some(data) = take_sse_event(&mut data_lines) {
+                on_event(&data)?;
+            }
+        } else if let Some(data) = line.strip_prefix("data:") {
+            data_lines.push(data.trim().to_string());
+        }
+    }
+    if let Some(data) = take_sse_event(&mut data_lines) {
+        on_event(&data)?;
+    }
+    Ok(())
+}
+
+fn take_sse_event(data_lines: &mut Vec<String>) -> Option<String> {
+    if data_lines.is_empty() {
+        return None;
+    }
+    let data = data_lines.join("\n");
+    data_lines.clear();
+    if data.trim().is_empty() || data.trim() == "[DONE]" {
+        return None;
+    }
+    Some(data)
 }
 
 fn apply_reasoning_summary_request(body: &mut Value) {
@@ -2400,7 +3133,53 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::{Mutex, MutexGuard};
     use std::thread;
+
+    static GOOGLE_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct GoogleEnvGuard {
+        _lock: MutexGuard<'static, ()>,
+        project: Option<String>,
+        location: Option<String>,
+    }
+
+    impl GoogleEnvGuard {
+        fn set(project: Option<&str>, location: Option<&str>) -> Self {
+            let lock = GOOGLE_ENV_LOCK.lock().expect("google env lock");
+            let guard = Self {
+                _lock: lock,
+                project: std::env::var("GOOGLE_CLOUD_PROJECT").ok(),
+                location: std::env::var("GOOGLE_CLOUD_LOCATION").ok(),
+            };
+            set_or_remove_env("GOOGLE_CLOUD_PROJECT", project);
+            set_or_remove_env("GOOGLE_CLOUD_LOCATION", location);
+            guard
+        }
+    }
+
+    impl Drop for GoogleEnvGuard {
+        fn drop(&mut self) {
+            set_or_remove_env("GOOGLE_CLOUD_PROJECT", self.project.as_deref());
+            set_or_remove_env("GOOGLE_CLOUD_LOCATION", self.location.as_deref());
+        }
+    }
+
+    fn set_or_remove_env(name: &str, value: Option<&str>) {
+        unsafe {
+            if let Some(value) = value {
+                std::env::set_var(name, value);
+            } else {
+                std::env::remove_var(name);
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct CapturedRequest {
+        request_text: String,
+        body: Value,
+    }
 
     #[test]
     fn fake_provider_returns_scripted_events() -> Result<()> {
@@ -2441,6 +3220,33 @@ mod tests {
             vec![ModelEvent::Done]
         );
         Ok(())
+    }
+
+    #[test]
+    fn google_adc_config_requires_project_and_location_env() {
+        let _env = GoogleEnvGuard::set(None, Some("us-central1"));
+        let error = GoogleAdcConfig::from_env().unwrap_err().to_string();
+        assert!(error.contains("GOOGLE_CLOUD_PROJECT"));
+
+        drop(_env);
+        let _env = GoogleEnvGuard::set(Some("project-1"), None);
+        let error = GoogleAdcConfig::from_env().unwrap_err().to_string();
+        assert!(error.contains("GOOGLE_CLOUD_LOCATION"));
+
+        drop(_env);
+        let _env = GoogleEnvGuard::set(Some(" "), Some("us-central1"));
+        let error = GoogleAdcConfig::from_env().unwrap_err().to_string();
+        assert!(error.contains("GOOGLE_CLOUD_PROJECT is empty"));
+
+        drop(_env);
+        let _env = GoogleEnvGuard::set(Some("project-1"), Some("us-central1"));
+        assert_eq!(
+            GoogleAdcConfig::from_env().unwrap(),
+            GoogleAdcConfig {
+                project_id: "project-1".to_string(),
+                location: "us-central1".to_string(),
+            }
+        );
     }
 
     #[test]
@@ -3087,6 +3893,216 @@ mod tests {
     }
 
     #[test]
+    fn google_adc_gemini_provider_parses_sse_tool_call_and_usage() -> Result<()> {
+        let sse = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Working.\\n\"},{\"functionCall\":{\"name\":\"done\",\"args\":{\"result\":\"ok\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":4,\"totalTokenCount\":7}}\n\n",
+        );
+        let (base_url, handle) = spawn_capturing_mock_server(sse.to_string(), "text/event-stream")?;
+        let provider = GoogleAdcProvider::with_auth(
+            "project-1",
+            "us-central1",
+            "gemini-3.5-flash",
+            base_url,
+            GoogleAdcAuth::static_token("test-google-token"),
+        );
+
+        let events = provider.start_turn(ProviderTurn {
+            messages: vec![json!({"role": "user", "content": "finish"})],
+            tools: vec![ToolSpec {
+                name: "done".to_string(),
+                description: "finish".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": { "result": { "type": "string" } },
+                    "required": ["result"],
+                    "additionalProperties": false
+                }),
+            }],
+        })?;
+        let captured = handle.join().expect("mock server thread");
+
+        assert!(captured.request_text.starts_with(
+            "POST /v1/projects/project-1/locations/us-central1/publishers/google/models/gemini-3.5-flash:streamGenerateContent?alt=sse "
+        ));
+        assert!(captured
+            .request_text
+            .to_ascii_lowercase()
+            .contains("authorization: bearer test-google-token"));
+        assert!(captured.body.get("systemInstruction").is_some());
+        assert_eq!(captured.body["contents"][0]["role"], "user");
+        assert_eq!(
+            captured.body["tools"][0]["functionDeclarations"][0]["name"],
+            "done"
+        );
+        assert!(events.contains(&ModelEvent::TextDelta {
+            text: "Working.\n".to_string(),
+        }));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ModelEvent::ToolCall { call }
+                if call.name == "done" && call.arguments == json!({"result": "ok"})
+        )));
+        assert!(events.contains(&ModelEvent::Usage {
+            usage: ModelUsage {
+                input_tokens: Some(3),
+                output_tokens: Some(4),
+                total_tokens: Some(7),
+                cost_usd: None,
+                ..Default::default()
+            }
+        }));
+        assert!(events.contains(&ModelEvent::Done));
+        Ok(())
+    }
+
+    #[test]
+    fn google_adc_claude_provider_parses_sse_tool_call_and_usage() -> Result<()> {
+        let sse = concat!(
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Working.\\n\"}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_123\",\"name\":\"done\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"result\\\":\\\"ok\\\"}\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":5,\"output_tokens\":6}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let (base_url, handle) = spawn_capturing_mock_server(sse.to_string(), "text/event-stream")?;
+        let provider = GoogleAdcProvider::with_auth(
+            "project-1",
+            "us-central1",
+            "claude-sonnet-4-6",
+            base_url,
+            GoogleAdcAuth::static_token("test-google-token"),
+        );
+
+        let events = provider.start_turn(ProviderTurn {
+            messages: vec![json!({"role": "user", "content": "finish"})],
+            tools: vec![ToolSpec {
+                name: "done".to_string(),
+                description: "finish".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": { "result": { "type": "string" } },
+                    "required": ["result"],
+                    "additionalProperties": false
+                }),
+            }],
+        })?;
+        let captured = handle.join().expect("mock server thread");
+
+        assert!(captured.request_text.starts_with(
+            "POST /v1/projects/project-1/locations/us-central1/publishers/anthropic/models/claude-sonnet-4-6:streamRawPredict "
+        ));
+        assert!(captured
+            .request_text
+            .to_ascii_lowercase()
+            .contains("authorization: bearer test-google-token"));
+        assert_eq!(captured.body["anthropic_version"], "vertex-2023-10-16");
+        assert!(captured.body.get("model").is_none());
+        assert_eq!(captured.body["tools"][0]["name"], "done");
+        assert!(events.contains(&ModelEvent::TextDelta {
+            text: "Working.\n".to_string(),
+        }));
+        assert!(events.contains(&ModelEvent::ToolCall {
+            call: ToolCall {
+                id: "toolu_123".to_string(),
+                name: "done".to_string(),
+                arguments: json!({"result": "ok"}),
+            }
+        }));
+        assert!(events.contains(&ModelEvent::Usage {
+            usage: ModelUsage {
+                input_tokens: Some(5),
+                output_tokens: Some(6),
+                total_tokens: Some(11),
+                cost_usd: None,
+                ..Default::default()
+            }
+        }));
+        assert!(events.contains(&ModelEvent::Done));
+        Ok(())
+    }
+
+    #[test]
+    fn google_adc_claude_provider_parses_json_response() -> Result<()> {
+        let (base_url, handle) = spawn_capturing_mock_server(
+            json!({
+                "model": "claude-sonnet-4-6",
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    { "type": "text", "text": "live-ok" }
+                ],
+                "usage": {
+                    "input_tokens": 19,
+                    "cache_read_input_tokens": 5561,
+                    "cache_creation_input_tokens": 0,
+                    "output_tokens": 6
+                }
+            })
+            .to_string(),
+            "application/json",
+        )?;
+        let provider = GoogleAdcProvider::with_auth(
+            "project-1",
+            "global",
+            "claude-sonnet-4-6",
+            base_url,
+            GoogleAdcAuth::static_token("test-google-token"),
+        );
+
+        let events = provider.start_turn(ProviderTurn {
+            messages: vec![json!({"role": "user", "content": "finish"})],
+            tools: Vec::new(),
+        })?;
+        let captured = handle.join().expect("mock server thread");
+
+        assert!(captured.request_text.starts_with(
+            "POST /v1/projects/project-1/locations/global/publishers/anthropic/models/claude-sonnet-4-6:streamRawPredict "
+        ));
+        assert!(events.contains(&ModelEvent::TextDelta {
+            text: "live-ok".to_string(),
+        }));
+        assert!(events.contains(&ModelEvent::Usage {
+            usage: ModelUsage {
+                input_tokens: Some(19),
+                input_cached_tokens: Some(5561),
+                input_cache_creation_tokens: Some(0),
+                output_tokens: Some(6),
+                total_tokens: Some(25),
+                cost_usd: None,
+                ..Default::default()
+            }
+        }));
+        assert!(events.contains(&ModelEvent::Done));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real Google ADC, project/location env, network, and Vertex Anthropic access"]
+    fn live_google_adc_claude_smoke() -> Result<()> {
+        let model = std::env::var("BUT_LIVE_GEMINI_ENTERPRISE_CLAUDE_MODEL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "claude-sonnet-4-6".to_string());
+        let provider = GoogleAdcProvider::from_env(model)?;
+        let events = provider.start_turn(ProviderTurn {
+            messages: vec![json!({
+                "role": "user",
+                "content": "Reply with exactly this text and no extra words: live-ok"
+            })],
+            tools: Vec::new(),
+        })?;
+        eprintln!("live Gemini Enterprise Agent Platform Claude events: {events:#?}");
+
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ModelEvent::TextDelta { text } if !text.trim().is_empty()
+        )));
+        assert!(events.contains(&ModelEvent::Done));
+        Ok(())
+    }
+
+    #[test]
     fn claude_code_oauth_url_and_callback_parser_match_main_contract() {
         let (verifier, challenge) = claude_code_oauth_pkce();
         let url = claude_code_oauth_authorize_url(&verifier, &challenge);
@@ -3179,5 +4195,76 @@ mod tests {
                 .expect("write response");
         });
         Ok((format!("http://{addr}/v1"), handle))
+    }
+
+    fn spawn_capturing_mock_server(
+        body: String,
+        content_type: &'static str,
+    ) -> Result<(String, thread::JoinHandle<CapturedRequest>)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let request = read_http_request(&mut stream);
+            let request_text = String::from_utf8_lossy(&request).to_string();
+            let body_text = http_request_body(&request_text);
+            let parsed_body = serde_json::from_str(body_text).expect("parse captured request body");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write response");
+            CapturedRequest {
+                request_text,
+                body: parsed_body,
+            }
+        });
+        Ok((format!("http://{addr}"), handle))
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        let mut request = Vec::new();
+        let mut buf = [0_u8; 1024];
+        let mut headers_end = None;
+        let mut content_length = None;
+        loop {
+            let read = stream.read(&mut buf).expect("read request");
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buf[..read]);
+            if headers_end.is_none() {
+                headers_end = request
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .map(|idx| idx + 4);
+                if let Some(end) = headers_end {
+                    let headers = String::from_utf8_lossy(&request[..end]);
+                    content_length = headers.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    });
+                }
+            }
+            if let Some(end) = headers_end {
+                let expected_len = end + content_length.unwrap_or(0);
+                if request.len() >= expected_len {
+                    break;
+                }
+            }
+        }
+        request
+    }
+
+    fn http_request_body(request_text: &str) -> &str {
+        request_text
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body)
+            .unwrap_or_default()
     }
 }

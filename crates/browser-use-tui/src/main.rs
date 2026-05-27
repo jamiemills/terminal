@@ -19,7 +19,8 @@ use browser_use_protocol::{
     project_workbench, EventRecord, SessionMeta, SessionStatus, WorkbenchState,
 };
 use browser_use_providers::{
-    claude_code_oauth_authorize_url, claude_code_oauth_pkce, ClaudeCodeOAuthCredential, CodexAuth,
+    claude_code_oauth_authorize_url, claude_code_oauth_pkce, google_adc_ready,
+    ClaudeCodeOAuthCredential, CodexAuth,
 };
 #[cfg(not(test))]
 use browser_use_providers::{
@@ -70,10 +71,11 @@ use render::{
 };
 use runtime::run_agent_thread;
 use settings::{
-    browser_use_cloud_env_key_present, is_claude_code_account, provider_model_for_display,
-    AgentBackend, ACCOUNT_ANTHROPIC, ACCOUNT_CHOICES, ACCOUNT_CODEX, ACCOUNT_DEEPSEEK,
-    ACCOUNT_OPENAI, ACCOUNT_OPENROUTER, BROWSER_CHOICES, BROWSER_LOCAL_CHROME, BROWSER_USE_CLOUD,
-    BROWSER_USE_CLOUD_API_KEY_SETTING, MODEL_CHOICES, VISIBLE_MODEL_CHOICES,
+    browser_use_cloud_env_key_present, is_claude_code_account, is_google_adc_account,
+    provider_model_for_display, AgentBackend, ACCOUNT_ANTHROPIC, ACCOUNT_CHOICES, ACCOUNT_CODEX,
+    ACCOUNT_DEEPSEEK, ACCOUNT_GOOGLE_ADC, ACCOUNT_OPENAI, ACCOUNT_OPENROUTER, BROWSER_CHOICES,
+    BROWSER_LOCAL_CHROME, BROWSER_USE_CLOUD, BROWSER_USE_CLOUD_API_KEY_SETTING, MODEL_CHOICES,
+    VISIBLE_MODEL_CHOICES,
 };
 
 const DOUBLE_ESCAPE_STOP_WINDOW: Duration = Duration::from_millis(1500);
@@ -82,6 +84,7 @@ const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const RESIZE_DEBOUNCE_INTERVAL: Duration = Duration::from_millis(80);
 const ANIM_TICK_INTERVAL: Duration = Duration::from_millis(16); // ~60 fps
 const LIVE_SPINNER_TICK_INTERVAL: Duration = Duration::from_millis(120);
+const GOOGLE_ADC_READY_TTL: Duration = Duration::from_secs(60);
 const CODEX_DEVICE_AUTH_URL: &str = "https://auth.openai.com/codex/device";
 
 #[derive(Debug, Parser)]
@@ -300,6 +303,7 @@ struct App {
     setup_result: Option<SetupResult>,
     claude_code_oauth: Option<ClaudeCodeOAuthFlow>,
     codex_login: Option<CodexLoginFlow>,
+    google_adc_ready_cache: std::cell::RefCell<Option<(Instant, Result<(), String>)>>,
     browser_notice: Option<String>,
     status_notice: Option<String>,
     agent_backend: AgentBackend,
@@ -732,6 +736,7 @@ impl App {
             setup_result: None,
             claude_code_oauth: None,
             codex_login: None,
+            google_adc_ready_cache: std::cell::RefCell::new(None),
             browser_notice: None,
             status_notice: None,
             agent_backend,
@@ -1505,6 +1510,8 @@ impl App {
             } else {
                 self.start_claude_code_oauth(account)?;
             }
+        } else if is_google_adc_account(&account) {
+            self.start_google_adc_auth(account)?;
         } else {
             self.start_auth_flow(account)?;
         }
@@ -1523,6 +1530,9 @@ impl App {
                     self.start_codex_auth(result.account)?;
                 } else if is_claude_code_account(&result.account) {
                     self.start_claude_code_oauth(result.account)?;
+                } else if is_google_adc_account(&result.account) {
+                    self.google_adc_ready_cache.replace(None);
+                    self.start_google_adc_auth(result.account)?;
                 } else {
                     self.start_auth_flow(result.account)?;
                 }
@@ -1691,6 +1701,10 @@ impl App {
             self.start_codex_auth(account)?;
             return Ok(());
         }
+        if is_google_adc_account(&account) {
+            self.start_google_adc_auth(account)?;
+            return Ok(());
+        }
         self.account = account.clone();
         self.start_auth_flow(account)?;
         Ok(())
@@ -1845,7 +1859,29 @@ impl App {
             }
             return Ok(());
         }
+        if is_google_adc_account(&account) {
+            self.start_google_adc_auth(account)?;
+            return Ok(());
+        }
         self.start_auth_entry(account);
+        Ok(())
+    }
+
+    fn start_google_adc_auth(&mut self, account: String) -> Result<()> {
+        self.account = account.clone();
+        self.persist_runtime_settings()?;
+        match self.google_adc_ready_result() {
+            Ok(()) => self.show_setup_result(
+                SetupResultKind::Success,
+                account,
+                "Google ADC is ready.".to_string(),
+            ),
+            Err(error) => self.show_setup_result(
+                SetupResultKind::Failure,
+                account,
+                format!("Google ADC is not ready: {error}"),
+            ),
+        }
         Ok(())
     }
 
@@ -2315,6 +2351,7 @@ impl App {
                 "auth.anthropic.api_key",
                 &["LLM_BROWSER_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"],
             )?,
+            ACCOUNT_GOOGLE_ADC => self.google_adc_ready_result().is_ok(),
             account if is_claude_code_account(account) => self.has_claude_code_oauth()?,
             ACCOUNT_CODEX => self.has_codex_login()?,
             _ => false,
@@ -2369,9 +2406,28 @@ impl App {
             {
                 Some("Anthropic API key is missing. Authenticate here before retrying.".to_string())
             }
+            AgentBackend::GoogleAdc => match self.google_adc_ready_result() {
+                Ok(()) => None,
+                Err(error) => Some(format!(
+                    "Google ADC is not ready ({error}). Run `gcloud auth application-default login` and set GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION."
+                )),
+            },
             _ => None,
         };
         Ok(notice)
+    }
+
+    fn google_adc_ready_result(&self) -> Result<(), String> {
+        let now = Instant::now();
+        if let Some((cached_at, cached)) = self.google_adc_ready_cache.borrow().clone() {
+            if now.duration_since(cached_at) < GOOGLE_ADC_READY_TTL {
+                return cached;
+            }
+        }
+        let result = google_adc_ready().map_err(|error| format!("{error:#}"));
+        self.google_adc_ready_cache
+            .replace(Some((now, result.clone())));
+        result
     }
 
     fn browser_notice(&self) -> Result<Option<String>> {
@@ -2518,6 +2574,7 @@ fn auth_setting_key(account: &str) -> &'static str {
         ACCOUNT_ANTHROPIC => "auth.anthropic.api_key",
         BROWSER_USE_CLOUD => BROWSER_USE_CLOUD_API_KEY_SETTING,
         account if is_claude_code_account(account) => "auth.claude_code.access_token",
+        ACCOUNT_GOOGLE_ADC => "auth.google_adc.placeholder",
         _ => "auth.codex.placeholder",
     }
 }
@@ -2529,6 +2586,7 @@ fn auth_secret_label(account: &str) -> &'static str {
         ACCOUNT_DEEPSEEK => "DeepSeek API key",
         ACCOUNT_ANTHROPIC => "Anthropic API key",
         BROWSER_USE_CLOUD => "Browser Use cloud key",
+        ACCOUNT_GOOGLE_ADC => "Google ADC",
         account if is_claude_code_account(account) => "Claude Code OAuth token",
         _ => "credential",
     }
@@ -2541,6 +2599,7 @@ fn account_kind(account: &str) -> &'static str {
         ACCOUNT_OPENROUTER => "openrouter",
         ACCOUNT_DEEPSEEK => "deepseek",
         ACCOUNT_ANTHROPIC => "anthropic",
+        ACCOUNT_GOOGLE_ADC => "google_adc",
         BROWSER_USE_CLOUD => "browser_use_cloud",
         account if is_claude_code_account(account) => "claude_code",
         _ => "unknown",
@@ -4477,7 +4536,10 @@ mod redesign_tests {
         let temp = tempfile::tempdir()?;
         let mut app = App::new(args(&temp))?;
         app.open_surface(Surface::Account);
-        app.selected_row = 3;
+        app.selected_row = settings::ACCOUNT_CHOICES
+            .iter()
+            .position(|account| *account == settings::ACCOUNT_OPENROUTER)
+            .expect("OpenRouter account choice exists");
         assert!(!app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))?);
         assert_eq!(app.surface, Surface::ApiKey);
         for ch in "sk-or-v1-test".chars() {
@@ -4507,7 +4569,13 @@ mod redesign_tests {
             let temp = tempfile::tempdir()?;
             let mut app = App::new(args(&temp))?;
             app.open_surface(Surface::Model);
-            app.selected_row = 5;
+            app.selected_row = settings::VISIBLE_MODEL_CHOICES
+                .iter()
+                .position(|&idx| {
+                    let choice = settings::MODEL_CHOICES[idx];
+                    choice.display == "Kimi K2.5" && choice.account == settings::ACCOUNT_OPENROUTER
+                })
+                .expect("Kimi K2.5 visible in model choices");
             assert!(!app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))?);
             assert_eq!(app.model, "Kimi K2.5");
             assert_eq!(app.account, "OpenRouter API key");
@@ -4789,7 +4857,10 @@ mod redesign_tests {
         let temp = tempfile::tempdir()?;
         let mut app = App::new(args(&temp))?;
         app.open_surface(Surface::Account);
-        app.selected_row = 3;
+        app.selected_row = settings::ACCOUNT_CHOICES
+            .iter()
+            .position(|account| *account == settings::ACCOUNT_OPENROUTER)
+            .expect("OpenRouter account choice exists");
         assert!(!app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))?);
         assert_eq!(app.surface, Surface::ApiKey);
         for ch in "sk-or-v1-test".chars() {
@@ -4956,6 +5027,55 @@ mod redesign_tests {
     }
 
     #[test]
+    fn google_adc_auth_uses_readiness_without_storing_google_secrets() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut app = ready_app(&temp)?;
+        app.google_adc_ready_cache
+            .replace(Some((Instant::now(), Ok(()))));
+        app.open_surface(Surface::Account);
+        app.selected_row = settings::ACCOUNT_CHOICES
+            .iter()
+            .position(|account| *account == settings::ACCOUNT_GOOGLE_ADC)
+            .expect("Google ADC account choice exists");
+
+        assert!(!app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))?);
+        assert_eq!(app.surface, Surface::SetupResult);
+        assert_eq!(app.api_key_account, None);
+        assert_eq!(app.account, settings::ACCOUNT_GOOGLE_ADC);
+        assert_eq!(
+            app.setup_result.as_ref().map(|result| &result.kind),
+            Some(&SetupResultKind::Success)
+        );
+        assert_eq!(app.store.get_setting("auth.google_adc.access_token")?, None);
+        assert_eq!(app.store.get_setting("auth.google_adc.project")?, None);
+        assert_eq!(app.store.get_setting("auth.google_adc.location")?, None);
+
+        let temp = tempfile::tempdir()?;
+        let mut app = ready_app(&temp)?;
+        app.google_adc_ready_cache.replace(Some((
+            Instant::now(),
+            Err("GOOGLE_CLOUD_PROJECT is missing".to_string()),
+        )));
+        app.start_auth_flow(settings::ACCOUNT_GOOGLE_ADC.to_string())?;
+
+        assert_eq!(app.surface, Surface::SetupResult);
+        assert_eq!(app.api_key_account, None);
+        assert_eq!(
+            app.setup_result.as_ref().map(|result| &result.kind),
+            Some(&SetupResultKind::Failure)
+        );
+        assert!(app
+            .setup_result
+            .as_ref()
+            .map(|result| result.message.contains("GOOGLE_CLOUD_PROJECT"))
+            .unwrap_or(false));
+        assert_eq!(app.store.get_setting("auth.google_adc.access_token")?, None);
+        assert_eq!(app.store.get_setting("auth.google_adc.project")?, None);
+        assert_eq!(app.store.get_setting("auth.google_adc.location")?, None);
+        Ok(())
+    }
+
+    #[test]
     fn credential_action_rows_are_real_menu_choices() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let mut app = ready_app(&temp)?;
@@ -5024,7 +5144,10 @@ mod redesign_tests {
         );
 
         app.open_surface(Surface::Setup);
-        app.selected_row = 3;
+        app.selected_row = settings::ACCOUNT_CHOICES
+            .iter()
+            .position(|account| *account == settings::ACCOUNT_OPENROUTER)
+            .expect("OpenRouter account choice exists");
         assert!(!app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))?);
         assert_eq!(app.surface, Surface::SetupConfirm);
         assert_eq!(

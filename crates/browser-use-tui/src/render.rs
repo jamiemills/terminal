@@ -11,9 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::palette;
 use crate::settings::{
-    is_claude_code_account, ACCOUNT_ANTHROPIC, ACCOUNT_CHOICES, ACCOUNT_CODEX, ACCOUNT_DEEPSEEK,
-    ACCOUNT_OPENAI, ACCOUNT_OPENROUTER, BROWSER_CHOICES, BROWSER_USE_CLOUD, MODEL_CHOICES,
-    VISIBLE_MODEL_CHOICES,
+    is_claude_code_account, is_google_adc_account, ACCOUNT_ANTHROPIC, ACCOUNT_CHOICES,
+    ACCOUNT_CODEX, ACCOUNT_DEEPSEEK, ACCOUNT_GOOGLE_ADC, ACCOUNT_OPENAI, ACCOUNT_OPENROUTER,
+    BROWSER_CHOICES, BROWSER_USE_CLOUD, MODEL_CHOICES, MODEL_SECTION_ORDER, VISIBLE_MODEL_CHOICES,
 };
 use crate::theme::*;
 use crate::transcript;
@@ -1538,6 +1538,12 @@ fn setup_confirm_lines(app: &App) -> Vec<Line<'static>> {
                 Line::from("  No API key or second terminal is required."),
             ]);
         }
+    } else if is_google_adc_account(account) {
+        lines.extend([
+            Line::from("  Uses Google Application Default Credentials."),
+            Line::from("  Requires GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION."),
+            Line::from("  No Google token is stored in browser-use state."),
+        ]);
     } else {
         lines.extend([
             Line::from("  Your key will be entered in the API key modal."),
@@ -1729,6 +1735,8 @@ fn account_lines(app: &App) -> Vec<Line<'static>> {
     for (idx, account) in ACCOUNT_CHOICES.iter().enumerate() {
         let status = if app.account_ready(account).unwrap_or(false) {
             "connected"
+        } else if is_google_adc_account(account) {
+            "needs ADC"
         } else if account.contains("API key") {
             "needs key"
         } else {
@@ -1812,35 +1820,26 @@ fn model_lines(app: &App) -> Vec<Line<'static>> {
         lines.push(Line::from(Span::styled(notice.clone(), failed())));
         lines.push(Line::from(""));
     }
-    lines.push(Line::from(Span::styled("recommended", muted())));
     let mut row_idx = 0;
-    for &idx in VISIBLE_MODEL_CHOICES.iter().filter(|&&idx| idx == 0) {
-        lines.push(model_row(idx, row_idx, app));
-        row_idx += 1;
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled("bring your own key", muted())));
-    for &idx in VISIBLE_MODEL_CHOICES
-        .iter()
-        .filter(|&&idx| (3..=5).contains(&idx))
-    {
-        lines.push(model_row(idx, row_idx, app));
-        row_idx += 1;
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled("openrouter", muted())));
-    for &idx in VISIBLE_MODEL_CHOICES
-        .iter()
-        .filter(|&&idx| (6..=8).contains(&idx))
-    {
-        lines.push(model_row(idx, row_idx, app));
-        row_idx += 1;
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled("deepseek", muted())));
-    for &idx in VISIBLE_MODEL_CHOICES.iter().filter(|&&idx| idx == 9) {
-        lines.push(model_row(idx, row_idx, app));
-        row_idx += 1;
+    let mut first_section = true;
+    for section in MODEL_SECTION_ORDER {
+        let section_rows: Vec<usize> = VISIBLE_MODEL_CHOICES
+            .iter()
+            .copied()
+            .filter(|&idx| MODEL_CHOICES[idx].section == section)
+            .collect();
+        if section_rows.is_empty() {
+            continue;
+        }
+        if !first_section {
+            lines.push(Line::from(""));
+        }
+        first_section = false;
+        lines.push(Line::from(Span::styled(section.heading(), muted())));
+        for idx in section_rows {
+            lines.push(model_row(idx, row_idx, app));
+            row_idx += 1;
+        }
     }
     lines
 }
@@ -1852,7 +1851,7 @@ fn model_row(idx: usize, row_idx: usize, app: &App) -> Line<'static> {
         app.model_configured && app.model == choice.display && app.account == choice.account;
     let name_style = if is_selected { bold() } else { text_style() };
     let access = access_label(choice.account);
-    let descriptor = descriptor_for(idx);
+    let descriptor = choice.descriptor;
     let descriptor_style = if descriptor == "needs key" {
         dim()
     } else {
@@ -1878,18 +1877,10 @@ fn access_label(account: &'static str) -> &'static str {
         "Codex login"
     } else if is_claude_code_account(account) {
         "Claude Code sub"
+    } else if account == ACCOUNT_GOOGLE_ADC {
+        "Google ADC"
     } else {
         account
-    }
-}
-
-fn descriptor_for(idx: usize) -> &'static str {
-    match idx {
-        0 => "best default",
-        1 => "good browser agent",
-        2 => "latest, strongest",
-        7 => "vision + tools",
-        _ => "needs key",
     }
 }
 
@@ -2347,6 +2338,7 @@ fn auth_secret_label(account: &str) -> &'static str {
         ACCOUNT_DEEPSEEK => "DeepSeek API key",
         ACCOUNT_ANTHROPIC => "Anthropic API key",
         BROWSER_USE_CLOUD => "Browser Use cloud key",
+        ACCOUNT_GOOGLE_ADC => "Google ADC",
         account if is_claude_code_account(account) => "Claude Code OAuth token",
         _ => "Credential",
     }
@@ -2358,6 +2350,8 @@ fn failure_actions(error: &str) -> (&'static str, &'static str) {
         ("Authenticate with OpenRouter", "Choose a different model")
     } else if lower.contains("deepseek") {
         ("Authenticate with DeepSeek", "Choose a different model")
+    } else if lower.contains("google adc") || lower.contains("google_cloud") {
+        ("Configure Google ADC", "Choose a different model")
     } else if lower.contains("openai") {
         ("Authenticate with OpenAI", "Choose a different model")
     } else if lower.contains("anthropic") || lower.contains("claude") {
