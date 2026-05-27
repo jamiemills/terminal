@@ -927,6 +927,8 @@ fn shared_google_adc_credentials() -> Result<AccessTokenCredentials> {
     }
     let runtime = shared_google_adc_runtime()?;
     let _enter = runtime.enter();
+    // Keep ADC source resolution in the Google auth library instead of
+    // reimplementing user, service-account, and metadata credential lookup.
     let credentials = GoogleAuthBuilder::default()
         .with_scopes([GOOGLE_CLOUD_PLATFORM_SCOPE])
         .build_access_token_credentials()
@@ -1295,16 +1297,17 @@ fn tool_specs_to_gemini_tools(tools: &[ToolSpec]) -> Vec<Value> {
     if tools.is_empty() {
         return Vec::new();
     }
-    vec![json!({
-        "functionDeclarations": tools
-            .iter()
-            .map(|tool| json!({
+    let declarations = tools
+        .iter()
+        .map(|tool| {
+            json!({
                 "name": tool.name,
                 "description": tool.description,
-                "parameters": tool.input_schema,
-            }))
-            .collect::<Vec<_>>()
-    })]
+                "parametersJsonSchema": tool.input_schema,
+            })
+        })
+        .collect::<Vec<_>>();
+    vec![json!({ "functionDeclarations": declarations })]
 }
 
 fn parse_gemini_sse_stream(
@@ -1475,11 +1478,7 @@ fn parse_claude_sse_event(
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_string(),
-                        input_json: block
-                            .get("input")
-                            .filter(|input| !input.is_null())
-                            .map(ToString::to_string)
-                            .unwrap_or_default(),
+                        input_json: claude_initial_tool_input_json(block.get("input")),
                     },
                 );
             }
@@ -1521,8 +1520,7 @@ fn parse_claude_sse_event(
             let index = event.get("index").and_then(Value::as_i64).unwrap_or(0);
             if let Some(block) = blocks.remove(&index) {
                 if !block.name.is_empty() {
-                    let arguments = serde_json::from_str::<Value>(&block.input_json)
-                        .unwrap_or_else(|_| json!({}));
+                    let arguments = parse_claude_tool_input(&block)?;
                     on_event(ModelEvent::ToolCall {
                         call: ToolCall {
                             id: if block.id.is_empty() {
@@ -1550,6 +1548,26 @@ fn parse_claude_sse_event(
         _ => {}
     }
     Ok(())
+}
+
+fn claude_initial_tool_input_json(input: Option<&Value>) -> String {
+    match input {
+        Some(Value::Object(object)) if object.is_empty() => String::new(),
+        Some(Value::Null) | None => String::new(),
+        Some(input) => input.to_string(),
+    }
+}
+
+fn parse_claude_tool_input(block: &ClaudeBlock) -> Result<Value> {
+    if block.input_json.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(&block.input_json).with_context(|| {
+        format!(
+            "parse Gemini Enterprise Agent Platform Claude tool input JSON for {}",
+            block.name
+        )
+    })
 }
 
 fn for_each_sse_event(
@@ -3934,6 +3952,18 @@ mod tests {
             captured.body["tools"][0]["functionDeclarations"][0]["name"],
             "done"
         );
+        assert_eq!(
+            captured.body["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"],
+            json!({
+                "type": "object",
+                "properties": { "result": { "type": "string" } },
+                "required": ["result"],
+                "additionalProperties": false
+            })
+        );
+        assert!(captured.body["tools"][0]["functionDeclarations"][0]
+            .get("parameters")
+            .is_none());
         assert!(events.contains(&ModelEvent::TextDelta {
             text: "Working.\n".to_string(),
         }));
@@ -3956,10 +3986,56 @@ mod tests {
     }
 
     #[test]
+    fn google_adc_gemini_provider_preserves_json_schema_tool_features() -> Result<()> {
+        let sse = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+        );
+        let (base_url, handle) = spawn_capturing_mock_server(sse.to_string(), "text/event-stream")?;
+        let provider = GoogleAdcProvider::with_auth(
+            "project-1",
+            "us-central1",
+            "gemini-3.5-flash",
+            base_url,
+            GoogleAdcAuth::static_token("test-google-token"),
+        );
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string" },
+                "glob": {
+                    "anyOf": [
+                        { "type": "string" },
+                        { "type": "array", "items": { "type": "string" } }
+                    ]
+                }
+            },
+            "required": ["query"],
+            "additionalProperties": false
+        });
+
+        let events = provider.start_turn(ProviderTurn {
+            messages: vec![json!({"role": "user", "content": "search"})],
+            tools: vec![ToolSpec {
+                name: "search_files".to_string(),
+                description: "Search files.".to_string(),
+                input_schema: schema.clone(),
+            }],
+        })?;
+        let captured = handle.join().expect("mock server thread");
+        let declaration = &captured.body["tools"][0]["functionDeclarations"][0];
+
+        assert_eq!(declaration["name"], "search_files");
+        assert_eq!(declaration["parametersJsonSchema"], schema);
+        assert!(declaration.get("parameters").is_none());
+        assert!(events.contains(&ModelEvent::Done));
+        Ok(())
+    }
+
+    #[test]
     fn google_adc_claude_provider_parses_sse_tool_call_and_usage() -> Result<()> {
         let sse = concat!(
             "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Working.\\n\"}}\n\n",
-            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_123\",\"name\":\"done\"}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_123\",\"name\":\"done\",\"input\":{}}}\n\n",
             "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"result\\\":\\\"ok\\\"}\"}}\n\n",
             "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
             "data: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":5,\"output_tokens\":6}}\n\n",

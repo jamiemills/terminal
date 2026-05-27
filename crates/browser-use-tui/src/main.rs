@@ -1868,14 +1868,16 @@ impl App {
     }
 
     fn start_google_adc_auth(&mut self, account: String) -> Result<()> {
-        self.account = account.clone();
-        self.persist_runtime_settings()?;
         match self.google_adc_ready_result() {
-            Ok(()) => self.show_setup_result(
-                SetupResultKind::Success,
-                account,
-                "Google ADC is ready.".to_string(),
-            ),
+            Ok(()) => {
+                self.account = account.clone();
+                self.persist_runtime_settings()?;
+                self.show_setup_result(
+                    SetupResultKind::Success,
+                    account,
+                    "Google ADC is ready.".to_string(),
+                );
+            }
             Err(error) => self.show_setup_result(
                 SetupResultKind::Failure,
                 account,
@@ -5060,6 +5062,8 @@ mod redesign_tests {
 
         assert_eq!(app.surface, Surface::SetupResult);
         assert_eq!(app.api_key_account, None);
+        assert_eq!(app.account, settings::ACCOUNT_CODEX);
+        assert_eq!(app.store.get_setting("account")?, None);
         assert_eq!(
             app.setup_result.as_ref().map(|result| &result.kind),
             Some(&SetupResultKind::Failure)
